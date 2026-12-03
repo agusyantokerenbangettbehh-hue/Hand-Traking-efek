@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hand Tracking Filter</title>
+<style>
+:root{--bg:#05050a;--fg:#fff;--btn:rgba(0,0,0,.55);--on:#ff3ee0;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#05050a;--fg:#fff}}
+:root[data-theme="dark"]{--bg:#05050a;--fg:#fff}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,sans-serif;overflow:hidden;touch-action:manipulation}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+#v{position:fixed;width:64px;height:64px;opacity:.01;pointer-events:none}
+#bar{position:fixed;left:0;right:0;bottom:env(safe-area-inset-bottom,0px);display:flex;flex-wrap:wrap;gap:6px;justify-content:center;padding:8px}
+button{background:var(--btn);color:var(--fg);border:1px solid rgba(255,255,255,.25);border-radius:999px;padding:9px 13px;font:600 13px system-ui;backdrop-filter:blur(6px)}
+button.on{background:var(--on);border-color:#fff}
+#msg{position:fixed;left:10px;right:10px;top:calc(env(safe-area-inset-top,0px) + 62px);font-size:12px;color:#ffd36b;text-shadow:0 1px 2px #000;pointer-events:none}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:rgba(5,5,10,.88);text-align:center;padding:24px}
+#start h1{margin:0;font-size:22px}
+#start p{margin:0;max-width:320px;font-size:14px;opacity:.85;line-height:1.5}
+#start button{font-size:17px;padding:14px 28px;background:var(--on)}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="msg"></div>
+<div id="bar">
+ <button data-m="0" class="on">Normal</button><button data-m="1">Love</button><button data-m="2">Petir</button><button data-m="3">Laser</button>
+ <button id="bCam">Kamera</button><button id="bMir" class="on">Mirror</button><button id="bFs">Layar penuh</button>
+</div>
+<div id="start">
+ <h1>Hand Tracking Filter</h1>
+ <p>Filter Flying Love, Extreme Thunderstorm, dan Cyberpunk Laser Club yang mengikuti tanganmu. Gesture: 🫶 = Love, 👎 = Petir, 🤟 = Disco. Tangan tidak terdeteksi = Normal. Pinch atau ketuk layar untuk efek.</p>
+ <button id="go">Mulai kamera</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+const $=s=>document.querySelector(s),cv=$('#c'),ctx=cv.getContext('2d'),vid=$('#v');
+let W,H,K=1,mode=0,mirror=true,facing='user',raw=[],sm=[],pts=[],pinches=[],tracker=null,trackerOk=false,busy=false,running=false,stream=null;
+const FN=['NORMAL','FLYING LOVE','EXTREME THUNDERSTORM','CYBERPUNK LASER CLUB'],FC=['#fff','#ff78ff','#ffc878','#00ffff'];
+const CONN=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const HC=['#ff00dc','#c83cff','#ff96ff','#a028ff'];
+const S={hearts:[],bolts:[],rain:null,flash:0,timer:.5,bars:new Array(36).fill(0)};
+function resize(){const r=Math.min(1,960/Math.max(innerWidth,innerHeight));W=cv.width=Math.round(innerWidth*r);H=cv.height=Math.round(innerHeight*r);K=Math.max(W,H)/960}
+addEventListener('resize',resize);resize();
+const HP=new Path2D();for(let i=0;i<=48;i++){const t=i/48*Math.PI*2,x=16*Math.sin(t)**3/17,y=-(13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t))/17;i?HP.lineTo(x,y):HP.moveTo(x,y)}HP.closePath();
+const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+const msg=t=>$('#msg').textContent=t;
+function fingers(p){let n=0;for(const[t,q]of[[8,6],[12,10],[16,14],[20,18]])if(D(p[t],p[0])>D(p[q],p[0])*1.15)n++;if(D(p[4],p[17])>D(p[3],p[17])*1.05)n++;return n}
+const pinchNow=p=>D(p[4],p[8])<.3*D(p[0],p[9]);
+const ext=(p,t,q)=>D(p[t],p[0])>D(p[q],p[0])*1.15,cur=(p,t,q)=>D(p[t],p[0])<D(p[q],p[0])*1.05;
+const thumbOut=p=>D(p[4],p[17])>D(p[3],p[17])*1.05&&D(p[4],p[5])>.5*D(p[0],p[9]);
+function poseOf(p){const pl=D(p[0],p[9]),I=ext(p,8,6),M=ext(p,12,10),Pk=ext(p,20,18),ci=cur(p,8,6),cm=cur(p,12,10),cr=cur(p,16,14),cp=cur(p,20,18);
+ if(ci&&cm&&cr&&cp&&D(p[4],p[0])>pl*.9&&p[4][1]>p[5][1]+.5*pl&&p[4][1]>p[3][1])return 'down';
+ if(I&&Pk&&cm&&cr&&thumbOut(p))return 'ily';
+ return ''}
+function heart(a,b){const pl=(D(a[0],a[9])+D(b[0],b[9]))/2;return D(a[8],b[8])<pl&&D(a[4],b[4])<pl&&Math.min(a[4][1],b[4][1])-Math.max(a[8][1],b[8][1])>.4*pl&&D(a[0],b[0])>.8*pl}
+function bolt(a,b,it=6){let p=[a,b],off=D(a,b)*.18;for(let k=0;k<it;k++){const n=[p[0]];for(let i=0;i<p.length-1;i++){const u=p[i],v=p[i+1],dx=v[0]-u[0],dy=v[1]-u[1],l=Math.hypot(dx,dy)||1,o=(Math.random()*2-1)*off;n.push([(u[0]+v[0])/2-dy/l*o,(u[1]+v[1])/2+dx/l*o],v)}p=n;off/=2}return p}
+function line(p){ctx.beginPath();p.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));ctx.stroke()}
+function mapPts(lm){const vw=vid.videoWidth||1280,vh=vid.videoHeight||720,s=Math.max(W/vw,H/vh),ox=(W-vw*s)/2,oy=(H-vh*s)/2;return lm.map(p=>[ox+(mirror?1-p.x:p.x)*vw*s,oy+p.y*vh*s])}
+function smooth(){if(raw.length!==sm.length){sm=raw.map(h=>h.map(p=>({x:p.x,y:p.y})));return}let r=raw;if(r.length===2){const d=(a,b)=>Math.hypot(a[0].x-b[0].x,a[0].y-b[0].y);if(d(sm[0],r[1])+d(sm[1],r[0])<d(sm[0],r[0])+d(sm[1],r[1]))r=[r[1],r[0]]}sm=sm.map((h,i)=>h.map((p,j)=>({x:p.x+(r[i][j].x-p.x)*.65,y:p.y+(r[i][j].y-p.y)*.65})))}
+
+async function initTracker(){try{if(typeof Hands==='undefined')throw 0;tracker=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});tracker.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});tracker.onResults(r=>{raw=r.multiHandLandmarks||[]});msg('Memuat model tangan…');await tracker.initialize();trackerOk=true;msg('')}catch(e){msg('Model tangan gagal dimuat, jadi deteksi tangan mati. Filter tetap jalan; ketuk layar untuk efek.')}}
+async function trackLoop(){if(trackerOk&&!busy&&vid.readyState>=2){busy=true;try{await tracker.send({image:vid})}catch(e){}busy=false}setTimeout(trackLoop,0)}
+async function startCam(){if(stream)stream.getTracks().forEach(t=>t.stop());try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});vid.srcObject=stream;await vid.play()}catch(e){msg('Kamera tidak bisa dibuka. Izinkan akses kamera lalu muat ulang halaman.')}if(!running){running=true;initTracker();trackLoop();requestAnimationFrame(loop)}}
+
+function love(dt,t){ctx.fillStyle='rgba(255,70,205,.42)';ctx.fillRect(0,0,W,H);
+ const sp=(x,y,b)=>S.hearts.push({x,y,vx:b?(Math.random()-.5)*440:(Math.random()-.5)*60,vy:-(b?120+Math.random()*240:60+Math.random()*110),s:(8+Math.random()*18)*K,ph:Math.random()*6.28,c:HC[Math.random()*4|0],l:1});
+ pts.forEach(p=>[4,8,12,16,20].forEach(i=>{if(Math.random()<dt*5)sp(p[i][0],p[i][1])}));
+ if(Math.random()<dt*14)sp(Math.random()*W,H+10);
+ pinches.forEach(q=>{for(let i=0;i<18;i++)sp(q[0]+(Math.random()-.5)*30,q[1]+(Math.random()-.5)*30,1)});
+ S.hearts=S.hearts.filter(h=>{h.x+=h.vx*dt*K+Math.sin(t*3+h.ph)*25*dt;h.y+=h.vy*dt*K;h.vx*=.98;h.l-=dt*.3;return h.l>0&&h.y>-40});
+ if(S.hearts.length>260)S.hearts.splice(0,S.hearts.length-260);
+ for(const h of S.hearts){ctx.save();ctx.translate(h.x,h.y);ctx.scale(h.s,h.s);ctx.fillStyle=h.c;ctx.fill(HP);ctx.restore();ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(h.x-h.s*.35,h.y-h.s*.3,Math.max(1,h.s*.14),0,7);ctx.fill()}}
+
+function strike(q){const x0=W*(.1+Math.random()*.8);let tx,ty;if(q){[tx,ty]=q}else if(pts.length&&Math.random()<.7){const h=pts[Math.random()*pts.length|0][9];tx=h[0];ty=h[1]}else{tx=x0+(Math.random()-.5)*300;ty=H*(.55+Math.random()*.4)}
+ const p=bolt([x0,0],[tx,ty]),br=[];for(let i=0;i<1+Math.random()*2;i++){const a=p[(p.length*(.2+Math.random()*.6))|0],g=Math.PI*(.25+Math.random()*.5),L=(80+Math.random()*140)*K;br.push(bolt(a,[a[0]+Math.cos(g)*L*(Math.random()<.5?-1:1),a[1]+Math.sin(g)*L],4))}
+ S.bolts.push({p,br,l:.28});S.flash=1}
+function thunder(dt){ctx.fillStyle='rgba(35,95,175,.38)';ctx.fillRect(0,0,W,H);ctx.fillStyle='rgba(0,0,15,.22)';ctx.fillRect(0,0,W,H);
+ if(!S.rain)S.rain=Array.from({length:220},()=>({x:Math.random()*W*1.2,y:Math.random()*H,s:700+Math.random()*600,l:14+Math.random()*20}));
+ ctx.strokeStyle='rgba(210,235,255,.75)';ctx.lineWidth=1;ctx.beginPath();
+ for(const r of S.rain){r.y+=r.s*dt*K;r.x-=r.s*.12*dt*K;if(r.y>H||r.x<-50){r.y=-r.l;r.x=Math.random()*W*1.2}ctx.moveTo(r.x,r.y);ctx.lineTo(r.x+r.l*.12*K,r.y-r.l*K)}ctx.stroke();
+ S.timer-=dt;if(S.timer<=0){strike();if(Math.random()<.3)strike();S.timer=.5+Math.random()*1.1}
+ pinches.forEach(q=>strike(q));
+ for(const b of S.bolts){b.l-=dt;if(b.l<=0||Math.random()<.25)continue;const a=b.l/.28;ctx.globalCompositeOperation='lighter';ctx.strokeStyle=`rgba(80,170,255,${a*.6})`;ctx.lineWidth=8*K;line(b.p);b.br.forEach(line);ctx.globalCompositeOperation='source-over';ctx.strokeStyle='#fff';ctx.lineWidth=2*K;line(b.p);b.br.forEach(line)}
+ S.bolts=S.bolts.filter(b=>b.l>0);S.flash*=Math.exp(-dt*9);if(S.flash>.03){ctx.fillStyle=`rgba(255,255,255,${S.flash*.35})`;ctx.fillRect(0,0,W,H)}}
+
+function cyber(dt,t){const beat=(t*128/60)%1,pulse=Math.max(0,1-beat*2.5),hue=(t*50)%360;
+ ctx.fillStyle=`hsla(${hue},90%,35%,.38)`;ctx.fillRect(0,0,W,H);ctx.fillStyle='rgba(0,0,20,.3)';ctx.fillRect(0,0,W,H);
+ if(pulse>.8){ctx.fillStyle='rgba(255,255,255,.07)';ctx.fillRect(0,0,W,H)}
+ const bx=W/2,by=46*K;ctx.globalCompositeOperation='lighter';
+ for(let i=0;i<9;i++){const a=Math.PI/2+Math.sin(t*1.1+i*.9)*.9+(i-4.5)*.18;ctx.strokeStyle=`hsl(${hue+120+i*40},100%,60%)`;ctx.lineWidth=(2+pulse*2)*K;ctx.beginPath();ctx.moveTo(bx,by);ctx.lineTo(bx+Math.cos(a)*3000,by+Math.sin(a)*3000);ctx.stroke()}
+ pts.forEach((p,hi)=>[8,12,16,20].forEach((tp,j)=>{const dx=p[tp][0]-p[tp-1][0],dy=p[tp][1]-p[tp-1][1],l=Math.hypot(dx,dy)||1;ctx.strokeStyle=`hsl(${hue+180+j*50+hi*80},100%,60%)`;ctx.lineWidth=2*K;ctx.beginPath();ctx.moveTo(p[tp][0],p[tp][1]);ctx.lineTo(p[tp][0]+dx/l*3000,p[tp][1]+dy/l*3000);ctx.stroke()}));
+ ctx.globalCompositeOperation='source-over';
+ ctx.strokeStyle='#ccc';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(bx,0);ctx.lineTo(bx,by-26*K);ctx.stroke();
+ ctx.fillStyle='#999';ctx.beginPath();ctx.arc(bx,by,26*K,0,7);ctx.fill();ctx.strokeStyle='#555';for(let k=1;k<5;k++){ctx.beginPath();ctx.ellipse(bx,by,26*K*k/5,26*K,0,0,7);ctx.stroke()}
+ ctx.fillStyle='#fff';for(let i=0;i<8;i++){const a=Math.random()*6.28,r=Math.random()*22*K;ctx.fillRect(bx+Math.cos(a)*r,by+Math.sin(a)*r,2,2)}
+ const nb=36,bw=W/nb;for(let i=0;i<nb;i++){const tg=(.35+.65*Math.abs(Math.sin(t*2+i*.55)))*(.35+.65*pulse)+Math.random()*.15*pulse;S.bars[i]+=(tg-S.bars[i])*Math.min(1,dt*18);const h=S.bars[i]*H*.28;ctx.fillStyle=`hsl(${hue+i*10},100%,55%)`;ctx.fillRect(i*bw+2,H-h,bw-4,h)}}
+
+const trails=[],pp={};let cand=null,candT=0,last=performance.now(),fps=0,gname='',manual=false,lastHand=0;
+function loop(now){requestAnimationFrame(loop);const dt=Math.min((now-last)/1000,.1);last=now;const t=now/1000;if(dt>0)fps=fps*.9+(1/dt)*.1;
+ ctx.globalCompositeOperation='source-over';
+ if(vid.readyState>=2){const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.max(W/vw,H/vh);ctx.save();if(mirror){ctx.translate(W,0);ctx.scale(-1,1)}ctx.drawImage(vid,(W-vw*s)/2,(H-vh*s)/2,vw*s,vh*s);ctx.restore()}else{ctx.fillStyle='#10101a';ctx.fillRect(0,0,W,H)}
+ smooth();pts=sm.map(mapPts);
+ const ev=pinches.splice(0);pinches=ev;
+ pts.forEach((p,i)=>{const c=pinchNow(p);if(c&&!pp[i])pinches.push([(p[4][0]+p[8][0])/2,(p[4][1]+p[8][1])/2]);pp[i]=c});
+ let tg;gname='';
+ if(pts.length===2&&heart(pts[0],pts[1])){tg=1;gname='🫶'}
+ else for(const p of pts){const g=poseOf(p);if(g==='down'){tg=2;gname='👎';break}if(g==='ily'){tg=3;gname='🤟';break}}
+ if(pts.length)lastHand=now;
+ else if(trackerOk&&!manual&&mode!==0&&now-lastHand>600){setMode(0,true);cand=null}
+ if(tg!==undefined){manual=false;if(tg!==mode){if(cand===tg){if(now-candT>450){setMode(tg,true);cand=null}}else{cand=tg;candT=now}}else cand=null}else cand=null;
+ if(mode===1)love(dt,t);else if(mode===2)thunder(dt);else if(mode===3)cyber(dt,t);
+ pinches=[];
+ const hc=mode===3?`hsl(${(t*50+120)%360},100%,60%)`:FC[mode===0?0:mode];
+ pts.forEach((p,i)=>{
+  ctx.lineCap='round';ctx.strokeStyle=hc;ctx.globalAlpha=.3;ctx.lineWidth=7*K;CONN.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(p[a][0],p[a][1]);ctx.lineTo(p[b][0],p[b][1]);ctx.stroke()});
+  ctx.globalAlpha=1;ctx.lineWidth=2*K;CONN.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(p[a][0],p[a][1]);ctx.lineTo(p[b][0],p[b][1]);ctx.stroke()});
+  ctx.fillStyle='#fff';p.forEach(q=>{ctx.beginPath();ctx.arc(q[0],q[1],2.5*K,0,7);ctx.fill()});
+  if(mode){const tr=trails[i]||(trails[i]=[]);tr.push(p[8]);if(tr.length>22)tr.shift();ctx.strokeStyle=hc;for(let k=1;k<tr.length;k++){const f=k/tr.length;ctx.globalAlpha=f;ctx.lineWidth=(1+f*6)*K;ctx.beginPath();ctx.moveTo(tr[k-1][0],tr[k-1][1]);ctx.lineTo(tr[k][0],tr[k][1]);ctx.stroke()}ctx.globalAlpha=1}});
+ trails.length=pts.length;
+ const y0=Math.max(34,innerHeight*0+34);ctx.font=`bold ${Math.round(18*K)}px system-ui`;ctx.textBaseline='alphabetic';
+ const ty=(parseFloat(getComputedStyle(document.documentElement).paddingTop)||0)*(W/innerWidth)+26*K;
+ ctx.fillStyle='#000';ctx.fillText('FILTER: '+FN[mode],13*K+1,ty+1);ctx.fillStyle=FC[mode];ctx.fillText('FILTER: '+FN[mode],13*K,ty);
+ ctx.font=`${Math.round(12*K)}px system-ui`;ctx.fillStyle='#fff';ctx.fillText('FPS '+Math.round(fps)+(trackerOk?' | tangan: '+pts.length:' | tangan: mati')+(gname?' | '+gname:''),13*K,ty+18*K);
+}
+function setMode(m,a){mode=m;if(!a)manual=true;document.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',+b.dataset.m===m))}
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>setMode(+b.dataset.m));
+$('#bMir').onclick=e=>{mirror=!mirror;e.target.classList.toggle('on',mirror)};
+$('#bCam').onclick=()=>{facing=facing==='user'?'environment':'user';mirror=facing==='user';$('#bMir').classList.toggle('on',mirror);startCam()};
+$('#bFs').onclick=()=>{try{document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()}catch(e){}};
+$('#go').onclick=()=>{$('#start').style.display='none';startCam()};
+cv.addEventListener('pointerdown',e=>{pinches.push([e.clientX*W/innerWidth,e.clientY*H/innerHeight])});
+</script>
+</body>
+</html>
